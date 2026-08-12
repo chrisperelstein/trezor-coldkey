@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trezor-coldkey"
+version = "0.1.0"
+description = "Coldkey OpenPGP workflow for Trezor devices"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LGPL-3.0-or-later"
+authors = [{name = "Chris Perelstein"}]
+keywords = ["gnupg", "openpgp", "trezor", "yubikey"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security :: Cryptography",
+]
+dependencies = [
+    "libagent @ git+https://github.com/romanz/trezor-agent.git@ca69bd41d046b2e0b8dc05e492c5c748e0699702",
+    "python-gnupg>=0.5.6",
+    "trezor-agent==0.13.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[project.scripts]
+trezor-coldkey = "trezor_coldkey.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/chrisperelstein/trezor-coldkey"
+Documentation = "https://github.com/chrisperelstein/trezor-coldkey/blob/main/docs/GPG-LIFECYCLE.md"
+Issues = "https://github.com/chrisperelstein/trezor-coldkey/issues"
+Source = "https://github.com/chrisperelstein/trezor-coldkey"
+Upstream = "https://github.com/romanz/trezor-agent"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
