@@ -54,23 +54,36 @@ def key_records(keys):
         yield from primary.get("subkey_info", {}).values()
 
 
-def export_public(gpg, home, fingerprint=None):
+def subkey_position(gpg, home, selector):
+    """Return the primary fingerprint and one-based position of a subkey."""
+    target = selector.replace(" ", "").upper()
+    matches = []
+    for primary in metadata(gpg, home):
+        subkeys = list(primary.get("subkey_info", {}).values())
+        matches.extend(
+            (primary["fingerprint"], position)
+            for position, subkey in enumerate(subkeys, 1)
+            if subkey.get("fingerprint") == target
+        )
+    if len(matches) != 1:
+        raise ValueError("subkey fingerprint must match exactly one subkey")
+    return matches[0]
+
+
+def public_state(gpg, home, fingerprint=None):
+    """Serialize the public keyring or one certificate, allowing empty output."""
     command = [gpg, "--homedir", str(home), "--export"]
     if fingerprint:
         command.append(fingerprint)
-    exported = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+
+
+def export_public(gpg, home, fingerprint=None):
+    exported = public_state(gpg, home, fingerprint)
     if not exported:
         target = repr(fingerprint) if fingerprint else "public certificates"
         raise KeyError(f"{target} not found in {home}")
     return exported
-
-
-def public_state(gpg, home):
-    """Return the complete public keyring serialization, including empty state."""
-    return subprocess.run(
-        [gpg, "--homedir", str(home), "--export"], check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
 
 
 def sync_public(gpg, source, destination, fingerprint=None):
@@ -85,12 +98,10 @@ def import_public(gpg, destination, exported):
     )
 
 
-def sync_both(gpg, trezor, local):
-    trezor_public = public_state(gpg, trezor)
-    local_public = public_state(gpg, local)
-    if not trezor_public and not local_public:
-        raise KeyError("both public keyrings are empty")
+def sync_both(gpg, trezor, local, fingerprint):
+    """Merge one selected public certificate between the two homes."""
+    trezor_public = export_public(gpg, trezor, fingerprint)
+    local_public = public_state(gpg, local, fingerprint)
     if local_public:
         import_public(gpg, trezor, local_public)
-    if trezor_public:
-        import_public(gpg, local, trezor_public)
+    import_public(gpg, local, trezor_public)

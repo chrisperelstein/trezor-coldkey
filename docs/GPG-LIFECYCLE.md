@@ -81,7 +81,8 @@ trezor-coldkey local-subkey --usage auth PRIMARY_FINGERPRINT
 
 GnuPG chooses each algorithm and the command reports what it created. Use an
 override such as `--algorithm ed25519`, `cv25519`, or `rsa3072` when needed.
-Pinentry protects the resulting local private key.
+GnuPG invokes Pinentry to set the local private-key passphrase; confirming an
+empty passphrase leaves that subkey unprotected.
 
 The preferred policy here is an expiring primary, renewed with the Trezor,
 and non-expiring daily subkeys. Independent subkey expiration is optional:
@@ -134,6 +135,28 @@ gpg --armor --export PRIMARY_FINGERPRINT > public-key.asc
 Add a replacement UID before revoking the old one. Revoke published UIDs and
 subkeys rather than deleting them, since imports can restore deleted packets.
 
+To remove an unpublished subkey packet only from the Trezor administration
+home, identify it by its full fingerprint:
+
+```text
+trezor-coldkey forget-subkey SUBKEY_FINGERPRINT
+```
+
+The Trezor agent advertises every subkey in the public certificate as secret,
+so ordinary GnuPG `delkey` cannot do this directly. Coldkey temporarily uses
+the installed regular `gpg-agent` for this public-only edit. It does not delete
+the local private subkey or revoke anything. A later sync can restore the
+packet if it remains in the regular home.
+
+Remove an unrelated public certificate imported by an older broad sync with:
+
+```text
+trezor-coldkey forget-key PRIMARY_FINGERPRINT
+```
+
+This is also public-only and reversible by importing or syncing the
+certificate again.
+
 ## Lost subkeys
 
 A lost subkey can be revoked without its private half. You need the Trezor
@@ -163,9 +186,11 @@ be revoked.
 trezor-coldkey sync
 ```
 
-Sync merges the public keyrings in both directions. It copies no private keys
-or ownertrust. Keep current public exports: revoking a lost subkey requires
-its public packet.
+Sync merges one public certificate in both directions. If the Trezor home has
+exactly one primary certificate, it is selected automatically. Otherwise use
+`trezor-coldkey sync PRIMARY_FINGERPRINT`. Sync copies no private keys or
+ownertrust. Keep current public exports: revoking a lost subkey requires its
+public packet.
 
 Test recovery before relying on it. Recreating the Trezor primary requires the
 seed, passphrase context, exact UID, curve, and creation timestamp. Import the

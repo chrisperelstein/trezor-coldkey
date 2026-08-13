@@ -37,7 +37,9 @@ the configuration needed to reach `trezor-gpg-agent`.
 | `init` | Create | Import public certificate | Required |
 | `local-subkey` | Import public binding | Install private subkey and binding | Required |
 | `gpg` | Read/write | No access | If GnuPG needs a private operation |
-| `sync` | Public import/export | Public import/export | Not required |
+| `forget-key` | Remove public certificate | No access | Not required |
+| `forget-subkey` | Remove public subkey packet | No access | Not required |
+| `sync` | Selected public certificate | Selected public certificate | Not required |
 
 The two homes must resolve to different paths.
 
@@ -68,9 +70,10 @@ practical compatibility rule.
 ```text
 local-subkey
   -> select the Trezor primary by fingerprint or exact UID
-  -> generate a key in a temporary GnuPG home
+  -> generate an unprotected key in a temporary GnuPG home
   -> extract its public packet and keygrip
   -> have the subkey and Trezor primary sign the binding
+  -> ask GnuPG to set the private-key passphrase
   -> import the public binding into the regular home
   -> install and verify the private key there
   -> import the public binding into the Trezor home
@@ -81,9 +84,13 @@ encryption keys, the temporary home needs a disposable Ed25519 primary because
 GnuPG cannot make cv25519 a primary key. Only the requested encryption subkey
 is retained.
 
-Pinentry protects the new local private key. This passphrase is unrelated to
-the Trezor passphrase. Pinentry selection follows `trezor-agent`: an explicit
-`--pinentry-program`, its configured Pinentry, then `pinentry` on `PATH`.
+The private key is unprotected only inside the mode-`0700` temporary home.
+Coldkey completes its signatures before asking GnuPG and Pinentry to set the
+final passphrase, if any, so signing subkeys do not prompt again for their
+embedded back-signature. This passphrase is unrelated to the Trezor passphrase.
+Pinentry selection follows `trezor-agent`: an explicit `--pinentry-program`,
+its configured Pinentry, then `pinentry` on `PATH`. GnuPG may also leave the
+key unprotected if the user confirms an empty passphrase.
 
 The Trezor primary makes the subkey-binding signature (`0x18`). A
 signing-capable subkey also makes an embedded back-signature (`0x19`) to prove
@@ -123,13 +130,15 @@ first when an operation depends on a newly imported component.
 ## Synchronization
 
 ```text
-regular --export -> Trezor --import
-Trezor  --export -> regular --import
+regular --export FINGERPRINT -> Trezor --import
+Trezor  --export FINGERPRINT -> regular --import
 ```
 
-GnuPG merges the public packets. No private keys, card stubs, ownertrust, or
-agent configuration are copied. Multiple certificates are supported. If one
-home is empty, sync bootstraps it from the other; two empty homes are an error.
+GnuPG merges the selected certificate's public packets. No unrelated
+certificates, private keys, card stubs, ownertrust, or agent configuration are
+copied. A lone Trezor primary is selected automatically; multiple primaries
+require an explicit fingerprint. An empty regular home is bootstrapped from
+the Trezor home.
 
 Sync is not deletion reconciliation. Imports can restore deleted packets, so
 published UIDs and subkeys should be revoked rather than removed.

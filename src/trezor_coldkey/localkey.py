@@ -71,6 +71,24 @@ class PublicKey:
         return self.fingerprint()[-8:]
 
 
+@dataclass
+class GeneratedKey:
+    public: PublicKey
+    signer: object
+    private: Path
+    gpg: str
+    home: Path
+    fingerprint: str
+
+    def set_passphrase(self):
+        """Ask GnuPG to set or explicitly omit the private-key passphrase."""
+        subprocess.run(
+            [self.gpg, "--homedir", str(self.home), "--change-passphrase",
+             f"{self.fingerprint}!"],
+            check=True,
+        )
+
+
 def _packets(blob):
     stream = io.BytesIO(blob)
     while stream.tell() < len(blob):
@@ -107,22 +125,32 @@ def generate(gpg, usage, algorithm=None, pinentry_program=None):
             f"pinentry-program {pinentry(pinentry_program)}\n", encoding="utf-8"
         )
         name = "Coldkey for Trezor temporary local key"
+        generate_command = [
+            gpg, "--homedir", raw_home, "--batch", "--pinentry-mode", "loopback",
+            "--passphrase", "",
+        ]
         if usage == "encrypt" and not algorithm.lower().startswith("rsa"):
             subprocess.run(
-                [gpg, "--homedir", raw_home, "--quick-generate-key", name,
-                 "ed25519", "cert", "0"], check=True,
+                generate_command + [
+                    "--quick-generate-key", name, "ed25519", "cert", "0",
+                ],
+                check=True,
             )
             listing = keyrings.metadata(gpg, raw_home, selector=name)
             primary = listing[0]["fingerprint"]
             subprocess.run(
-                [gpg, "--homedir", raw_home, "--quick-add-key", primary,
-                 algorithm, key_usage, "0"], check=True,
+                generate_command + [
+                    "--quick-add-key", primary, algorithm, key_usage, "0",
+                ],
+                check=True,
             )
             tag = 14
         else:
             subprocess.run(
-                [gpg, "--homedir", raw_home, "--quick-generate-key", name,
-                 algorithm, key_usage, "0"], check=True,
+                generate_command + [
+                    "--quick-generate-key", name, algorithm, key_usage, "0",
+                ],
+                check=True,
             )
             tag = 6
         listing = keyrings.metadata(gpg, raw_home, secret=True, selector=name)
@@ -132,12 +160,17 @@ def generate(gpg, usage, algorithm=None, pinentry_program=None):
             [gpg, "--homedir", raw_home, "--export", name], check=True,
             stdout=subprocess.PIPE,
         ).stdout
-        body = next(body for packet_tag, body in _packets(exported) if packet_tag == tag)
+        body = next(
+            (body for packet_tag, body in _packets(exported) if packet_tag == tag),
+            None,
+        )
+        if body is None:
+            raise ValueError("generated public-key packet not found")
         public = PublicKey(body, grip, _algorithm(record))
         signer = agent.signer(gpg, f"{fingerprint}!", home) if usage == "sign" else None
         private = home / "private-keys-v1.d" / f"{grip.upper()}.key"
         try:
-            yield public, signer, private
+            yield GeneratedKey(public, signer, private, gpg, home, fingerprint)
         finally:
             subprocess.run(
                 ["gpgconf", "--homedir", raw_home, "--kill", "gpg-agent"], check=False,

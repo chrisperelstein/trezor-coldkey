@@ -10,6 +10,13 @@ import pytest
 from trezor_coldkey import cli
 
 
+@contextmanager
+def regular_agent(*_):
+    yield [
+        "gpg", "--homedir", "/trezor", "--agent-program", "/usr/bin/gpg-agent",
+    ]
+
+
 def test_creation_time_timestamp(monkeypatch):
     assert cli._creation_time("981191106") == 981191106
     monkeypatch.setattr(cli.time, "time", lambda: 981191106)
@@ -50,6 +57,18 @@ def test_primary_rejects_key_without_uid(monkeypatch):
         cli._primary("gpg", Path("/keys"), "A" * 40)
 
 
+def test_primary_requires_selection_when_home_has_multiple_keys(monkeypatch):
+    keys = [
+        {"fingerprint": "A" * 40, "uids": ["First"]},
+        {"fingerprint": "B" * 40, "uids": ["Second"]},
+    ]
+    monkeypatch.setattr(cli.keyrings, "metadata", lambda *_: keys)
+
+    with pytest.raises(ValueError, match="exactly one primary"):
+        cli._primary("gpg", Path("/keys"))
+    assert cli._primary("gpg", Path("/keys"), "B" * 40) == ("B" * 40, "Second")
+
+
 def test_commands_are_exposed():
     assert cli.__version__ == version("trezor-coldkey")
     for command in ["init", "local-subkey"]:
@@ -57,7 +76,12 @@ def test_commands_are_exposed():
             "-", "_"
         )
     assert cli.parse_args(["gpg", "--list-keys"]).function.__name__ == "run_gpg"
+    assert cli.parse_args(["forget-subkey", "fingerprint"]).function.__name__ == (
+        "forget_subkey"
+    )
+    assert cli.parse_args(["forget-key", "fingerprint"]).function.__name__ == "forget_key"
     assert cli.parse_args(["sync"]).function.__name__ == "sync"
+    assert cli.parse_args(["sync", "fingerprint"]).primary == "fingerprint"
 
 
 def test_gpg_arguments_are_forwarded_verbatim():
@@ -95,6 +119,168 @@ def test_gpg_warns_when_trezor_public_state_changes(monkeypatch, capsys):
     assert public_state.call_count == 2
 
 
+def test_regular_agent_command_stops_agent_before_and_after(monkeypatch):
+    monkeypatch.setattr(cli, "_gpgconf", lambda _: "gpgconf")
+    monkeypatch.setattr(cli, "_regular_agent_binary", lambda _: "/usr/bin/gpg-agent")
+    run = mock.Mock()
+    monkeypatch.setattr(cli.subprocess, "run", run)
+
+    with cli._regular_agent_command("gpg", Path("/trezor")) as command:
+        assert command == [
+            "gpg", "--homedir", "/trezor", "--agent-program", "/usr/bin/gpg-agent",
+        ]
+
+    stop = ["gpgconf", "--homedir", "/trezor", "--kill", "gpg-agent"]
+    assert run.call_args_list == [
+        mock.call(stop, check=False),
+        mock.call(stop, check=False),
+    ]
+
+
+def test_forget_subkey_uses_regular_agent(monkeypatch, capsys):
+    args = cli.parse_args(["--homedir", "/trezor", "forget-subkey", "SUBKEY"])
+    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
+    position = mock.Mock(side_effect=[("PRIMARY", 3), ValueError("not found")])
+    monkeypatch.setattr(cli.keyrings, "subkey_position", position)
+    monkeypatch.setattr(cli, "_regular_agent_command", regular_agent)
+    quiet_run = mock.Mock()
+    monkeypatch.setattr(cli, "_quiet_run", quiet_run)
+
+    cli.forget_subkey(args)
+
+    quiet_run.assert_called_once_with(
+        ["gpg", "--homedir", "/trezor", "--agent-program", "/usr/bin/gpg-agent",
+         "--batch", "--command-fd", "0", "--edit-key", "PRIMARY"],
+        input_bytes=b"key 3\ndelkey\ny\nsave\n",
+    )
+    assert "later sync can restore it" in capsys.readouterr().err
+
+
+def test_sync_selects_one_primary_certificate(monkeypatch):
+    args = cli.parse_args([
+        "--homedir", "/trezor", "--local-gnupghome", "/local",
+        "sync", "PRIMARY",
+    ])
+    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
+    monkeypatch.setattr(cli, "_primary", lambda *_: ("FINGERPRINT", "John Doe"))
+    sync_both = mock.Mock()
+    monkeypatch.setattr(cli.keyrings, "sync_both", sync_both)
+
+    cli.sync(args)
+
+    sync_both.assert_called_once_with(
+        "gpg", Path("/trezor"), Path("/local"), "FINGERPRINT"
+    )
+
+
+def test_forget_key_uses_regular_agent(monkeypatch, capsys):
+    fingerprint = "F" * 40
+    args = cli.parse_args(["--homedir", "/trezor", "forget-key", fingerprint])
+    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
+    primary = mock.Mock(side_effect=[(fingerprint, "Old UID"), ValueError("not found")])
+    monkeypatch.setattr(cli, "_primary", primary)
+    monkeypatch.setattr(cli, "_regular_agent_command", regular_agent)
+    quiet_run = mock.Mock()
+    monkeypatch.setattr(cli, "_quiet_run", quiet_run)
+
+    cli.forget_key(args)
+
+    quiet_run.assert_called_once_with(
+        ["gpg", "--homedir", "/trezor", "--agent-program", "/usr/bin/gpg-agent",
+         "--batch", "--yes", "--delete-key", fingerprint]
+    )
+    assert "later sync can restore it" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(
+    not shutil.which("gpg") or not shutil.which("gpgconf"),
+    reason="GnuPG is not installed",
+)
+def test_forget_key_removes_only_selected_public_certificate(monkeypatch, gnupg_root):
+    home = gnupg_root / "forget-key"
+    home.mkdir(mode=0o700)
+    fingerprints = []
+    for name in ("Retained certificate", "Forgotten certificate"):
+        subprocess.run(
+            ["gpg", "--homedir", str(home), "--batch", "--passphrase", "",
+             "--quick-generate-key", name, "ed25519", "cert", "0"],
+            check=True,
+        )
+        fingerprints.append(cli.keyrings.metadata("gpg", home, selector=name)[0]["fingerprint"])
+    subprocess.run(
+        ["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], check=False,
+    )
+    shutil.rmtree(home / "private-keys-v1.d")
+    args = cli.parse_args([
+        "--homedir", str(home), "forget-key", fingerprints[1],
+    ])
+    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
+
+    cli.forget_key(args)
+
+    assert [key["fingerprint"] for key in cli.keyrings.metadata("gpg", home)] == [
+        fingerprints[0]
+    ]
+
+
+@pytest.mark.skipif(
+    not shutil.which("gpg") or not shutil.which("gpgconf"),
+    reason="GnuPG is not installed",
+)
+def test_forget_subkey_removes_only_selected_public_packet(
+        monkeypatch, gnupg_root, capsys):
+    home = gnupg_root / "forget-subkey"
+    home.mkdir(mode=0o700)
+    name = "Coldkey forget-subkey test"
+    subprocess.run(
+        ["gpg", "--homedir", str(home), "--batch", "--passphrase", "",
+         "--quick-generate-key", name, "ed25519", "cert", "0"],
+        check=True,
+    )
+    primary = cli.keyrings.metadata("gpg", home, selector=name)[0]["fingerprint"]
+    for usage in ("sign", "auth"):
+        subprocess.run(
+            ["gpg", "--homedir", str(home), "--batch", "--passphrase", "",
+             "--quick-add-key", primary, "ed25519", usage, "0"],
+            check=True,
+        )
+    subkeys = list(
+        cli.keyrings.metadata("gpg", home, selector=primary)[0]["subkey_info"].values()
+    )
+    selected, retained = (subkey["fingerprint"] for subkey in subkeys)
+    subprocess.run(
+        ["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], check=False,
+    )
+    shutil.rmtree(home / "private-keys-v1.d")
+    args = cli.parse_args([
+        "--homedir", str(home), "forget-subkey", selected,
+    ])
+    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
+    capsys.readouterr()
+
+    cli.forget_subkey(args)
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == (
+        "Removed the public subkey from the Trezor home. A later sync can restore it.\n"
+    )
+    remaining = list(
+        cli.keyrings.metadata("gpg", home, selector=primary)[0]["subkey_info"].values()
+    )
+    assert [subkey["fingerprint"] for subkey in remaining] == [retained]
+
+
+def test_quiet_run_replays_gpg_diagnostics(monkeypatch, capsys):
+    error = subprocess.CalledProcessError(2, ["gpg"], stderr=b"gpg: failed\n")
+    monkeypatch.setattr(cli.subprocess, "run", mock.Mock(side_effect=error))
+
+    with pytest.raises(subprocess.CalledProcessError):
+        cli._quiet_run(["gpg"])
+
+    assert capsys.readouterr().err == "gpg: failed\n"
+
+
 def test_init_places_curve_without_splitting_homedir(monkeypatch):
     args = cli.parse_args([
         "--homedir", "/trezor", "--local-gnupghome", "/daily",
@@ -127,10 +313,11 @@ def test_local_subkey_removes_incompatible_private_key_before_trezor_import(
     source.write_bytes(b"private")
     public = mock.Mock(algorithm="ed25519")
     public.fingerprint.return_value = b"\x01" * 20
+    generated_key = mock.Mock(public=public, signer=None, private=source)
 
     @contextmanager
     def generated(*_):
-        yield public, None, source
+        yield generated_key
 
     class Device:
         ui = None
@@ -150,7 +337,7 @@ def test_local_subkey_removes_incompatible_private_key_before_trezor_import(
     monkeypatch.setattr(cli.ui, "UI", lambda **_: object())
     monkeypatch.setattr(cli.client, "Client", lambda **_: mock.Mock())
     monkeypatch.setattr(cli.localkey, "generate", generated)
-    monkeypatch.setattr(cli.openpgp, "bind_subkey", lambda *_: b"certificate")
+    monkeypatch.setattr(cli.openpgp, "bind_subkey", lambda *_, **__: b"certificate")
     monkeypatch.setattr(cli.localkey, "secret_key_available", lambda *_: False)
     run = mock.Mock()
     monkeypatch.setattr(cli.subprocess, "run", run)
@@ -159,6 +346,7 @@ def test_local_subkey_removes_incompatible_private_key_before_trezor_import(
         cli.local_subkey(args)
 
     destination = local_home / "private-keys-v1.d" / source.name
+    generated_key.set_passphrase.assert_called_once_with()
     assert not destination.exists()
     assert run.call_count == 1
     assert run.call_args.args[0] == ["gpg", "--homedir", str(local_home), "--import"]

@@ -52,7 +52,6 @@ def signer(gpg, selector, homedir):
     records = list(keyrings.key_records(keys))
     target = selector.rstrip("!").replace(" ", "").upper()
     selected = [record for record in records if record.get("fingerprint") == target]
-    selected = selected or records[-1:]
     if not selected or not selected[0].get("keygrip"):
         raise KeyError(f"keygrip not found for {selector}")
 

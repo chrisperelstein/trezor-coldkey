@@ -4,9 +4,12 @@ import argparse
 import functools
 import io
 import os
+import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
+from contextlib import contextmanager
 from pathlib import Path
 
 from libagent import util
@@ -28,6 +31,55 @@ def _trezor_gpg():
     return str(executable)
 
 
+def _gpgconf(gpg):
+    executable = Path(gpg).with_name("gpgconf")
+    result = str(executable) if executable.is_file() else shutil.which("gpgconf")
+    if result is None:
+        raise FileNotFoundError("gpgconf not found")
+    return result
+
+
+def _regular_agent_binary(gpgconf):
+    components = subprocess.run(
+        [gpgconf, "--list-components"], check=True,
+        stdout=subprocess.PIPE, text=True,
+    ).stdout
+    for line in components.splitlines():
+        name, _description, executable = line.split(":", 2)
+        if name == "gpg-agent":
+            return urllib.parse.unquote(executable)
+    raise FileNotFoundError("gpg-agent not reported by gpgconf")
+
+
+@contextmanager
+def _regular_agent_command(gpg, home):
+    """Build a regular-agent command and stop either agent around its use."""
+    gpgconf = _gpgconf(gpg)
+    command = [
+        gpg, "--homedir", str(home),
+        "--agent-program", _regular_agent_binary(gpgconf),
+    ]
+    stop_agent = [gpgconf, "--homedir", str(home), "--kill", "gpg-agent"]
+    subprocess.run(stop_agent, check=False)
+    try:
+        yield command
+    finally:
+        subprocess.run(stop_agent, check=False)
+
+
+def _quiet_run(command, input_bytes=None):
+    """Suppress successful GnuPG chatter but replay diagnostics on failure."""
+    try:
+        return subprocess.run(
+            command, check=True, input=input_bytes,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            sys.stderr.write(error.stderr.decode("utf-8", errors="replace"))
+        raise
+
+
 def _homes(args):
     return keyrings.homes(args.homedir, args.local_gnupghome)
 
@@ -44,14 +96,17 @@ def _creation_time(value):
     return timestamp
 
 
-def _primary(gpg, home, selector):
+def _primary(gpg, home, selector=None):
     records = keyrings.metadata(gpg, home)
-    normalized = selector.replace(" ", "").upper()
-    matches = [item for item in records if item["fingerprint"] == normalized]
-    if not matches:
-        matches = [item for item in records if selector in item["uids"]]
+    if selector is None:
+        matches = records
+    else:
+        normalized = selector.replace(" ", "").upper()
+        matches = [item for item in records if item["fingerprint"] == normalized]
+        if not matches:
+            matches = [item for item in records if selector in item["uids"]]
     if len(matches) != 1:
-        raise ValueError("primary selector must match exactly one key")
+        raise ValueError("select exactly one primary key")
     if not matches[0]["uids"]:
         raise ValueError("selected primary key has no user ID")
     return matches[0]["fingerprint"], matches[0]["uids"][0]
@@ -89,23 +144,25 @@ def local_subkey(args):
     hardware_signer = functools.partial(hardware.sign, identity=identity)
     flags = {"sign": 2, "encrypt": 12, "auth": 32}[args.usage]
     with localkey.generate(gpg, args.usage, args.algorithm, args.pinentry_program) as generated:
-        public, reverse_signer, private = generated
         certificate = openpgp.bind_subkey(
-            primary_bytes, public, hardware_signer, flags, reverse_signer, args.expire
+            primary_bytes, generated.public, hardware_signer, flags,
+            subkey_signer=generated.signer, expiration=args.expire,
         )
-        destination = local_home / "private-keys-v1.d" / private.name
+        generated.set_passphrase()
+        destination = local_home / "private-keys-v1.d" / generated.private.name
         subprocess.run([gpg, "--homedir", str(local_home), "--import"],
                        check=True, input=certificate)
-        localkey.install_private(private, destination)
-        if not localkey.secret_key_available(gpg, local_home, public.fingerprint()):
+        localkey.install_private(generated.private, destination)
+        if not localkey.secret_key_available(
+                gpg, local_home, generated.public.fingerprint()):
             destination.unlink()
             raise ValueError(
                 "the configured GnuPG agent does not expose the installed local subkey"
             )
         subprocess.run([gpg, "--homedir", str(trezor_home), "--import"],
                        check=True, input=certificate)
-        print(f"algorithm: {public.algorithm}")
-        print(f"fingerprint: {util.hexlify(public.fingerprint())}")
+        print(f"algorithm: {generated.public.algorithm}")
+        print(f"fingerprint: {util.hexlify(generated.public.fingerprint())}")
 
 
 def run_gpg(args):
@@ -128,9 +185,59 @@ def run_gpg(args):
     return result.returncode
 
 
+def forget_subkey(args):
+    """Remove one public subkey packet from the Trezor administration home."""
+    gpg = _gpg()
+    home = keyrings.trezor_home(args.homedir)
+    primary, position = keyrings.subkey_position(gpg, home, args.subkey)
+    command = f"key {position}\ndelkey\ny\nsave\n".encode()
+    with _regular_agent_command(gpg, home) as gpg_command:
+        _quiet_run(
+            gpg_command + [
+                "--batch", "--command-fd", "0", "--edit-key", primary,
+            ],
+            input_bytes=command,
+        )
+    try:
+        keyrings.subkey_position(gpg, home, args.subkey)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("GnuPG did not remove the selected subkey")
+    print(
+        "Removed the public subkey from the Trezor home. A later sync can restore it.",
+        file=sys.stderr,
+    )
+
+
+def forget_key(args):
+    """Remove one public certificate from the Trezor administration home."""
+    gpg = _gpg()
+    home = keyrings.trezor_home(args.homedir)
+    fingerprint, _user_id = _primary(gpg, home, args.primary)
+    if args.primary.replace(" ", "").upper() != fingerprint:
+        raise ValueError("forget-key requires the full primary fingerprint")
+    with _regular_agent_command(gpg, home) as gpg_command:
+        _quiet_run(
+            gpg_command + ["--batch", "--yes", "--delete-key", fingerprint],
+        )
+    try:
+        _primary(gpg, home, fingerprint)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("GnuPG did not remove the selected public key")
+    print(
+        "Removed the public key from the Trezor home. A later sync can restore it.",
+        file=sys.stderr,
+    )
+
+
 def sync(args):
     trezor_home, local_home = _homes(args)
-    keyrings.sync_both(_gpg(), trezor_home, local_home)
+    gpg = _gpg()
+    fingerprint, _user_id = _primary(gpg, trezor_home, args.primary)
+    keyrings.sync_both(gpg, trezor_home, local_home, fingerprint)
 
 
 def parser():
@@ -154,7 +261,14 @@ def parser():
     command = commands.add_parser("gpg", prefix_chars="+", add_help=False)
     command.add_argument("gpg_arguments", nargs=argparse.REMAINDER)
     command.set_defaults(function=run_gpg)
+    command = commands.add_parser("forget-subkey")
+    command.add_argument("subkey")
+    command.set_defaults(function=forget_subkey)
+    command = commands.add_parser("forget-key")
+    command.add_argument("primary")
+    command.set_defaults(function=forget_key)
     command = commands.add_parser("sync")
+    command.add_argument("primary", nargs="?")
     command.set_defaults(function=sync)
     return result
 

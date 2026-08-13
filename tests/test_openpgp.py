@@ -25,6 +25,11 @@ def _fake_primary(created):
     return encode.create_primary(user_id, public, signer), signer
 
 
+def test_signing_subkey_requires_its_own_back_signer():
+    with pytest.raises(ValueError, match="back-signer"):
+        openpgp.bind_subkey(b"", None, None, 2)
+
+
 def _generated_key(home, algorithm, usage, secondary=False):
     name = f"temporary {algorithm} {usage}"
     if secondary:
@@ -83,7 +88,8 @@ def test_bound_subkey_works_with_regular_agent(gnupg_root, algorithm):
     reverse_signer = agent.signer("gpg", f"{fingerprint}!", source)
     primary, primary_signer = _fake_primary(subkey.created - 1)
     certificate = openpgp.bind_subkey(
-        primary, subkey, primary_signer, 2, reverse_signer, expiration=86400
+        primary, subkey, primary_signer, 2,
+        subkey_signer=reverse_signer, expiration=86400,
     )
     _install_private(source, destination, subkey, certificate)
     listing = subprocess.run(

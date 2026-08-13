@@ -76,6 +76,56 @@ def test_private_key_install_removes_partial_file(monkeypatch, tmp_path):
     assert not destination.exists()
 
 
+def test_generated_key_sets_passphrase_for_exact_fingerprint(monkeypatch, tmp_path):
+    run = mock.Mock()
+    monkeypatch.setattr(localkey.subprocess, "run", run)
+    generated = localkey.GeneratedKey(
+        public=mock.Mock(), signer=None, private=tmp_path / "private.key",
+        gpg="custom-gpg", home=tmp_path, fingerprint="FINGERPRINT",
+    )
+
+    generated.set_passphrase()
+
+    run.assert_called_once_with(
+        ["custom-gpg", "--homedir", str(tmp_path), "--change-passphrase",
+         "FINGERPRINT!"],
+        check=True,
+    )
+
+
+@pytest.mark.skipif(
+    not shutil.which("gpg") or not shutil.which("gpgconf"),
+    reason="GnuPG is not installed",
+)
+def test_generation_and_signing_precede_passphrase_protection(tmp_path):
+    log = tmp_path / "pinentry.log"
+    pinentry = tmp_path / "pinentry-test"
+    pinentry.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"log = open({str(log)!r}, 'a', encoding='utf-8')\n"
+        "print('OK test pinentry', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    command = line.rstrip('\\n')\n"
+        "    print(command, file=log, flush=True)\n"
+        "    if command.startswith('GETPIN'):\n"
+        "        print('D disposable test passphrase')\n"
+        "    print('OK', flush=True)\n",
+        encoding="utf-8",
+    )
+    pinentry.chmod(0o755)
+
+    with localkey.generate("gpg", "sign", "ed25519", str(pinentry)) as generated:
+        assert b"protected-private-key" not in generated.private.read_bytes()
+        generated.signer(b"\0" * 32)
+        assert not log.exists()
+
+        generated.set_passphrase()
+
+        assert b"protected-private-key" in generated.private.read_bytes()
+        assert log.read_text(encoding="utf-8").count("GETPIN") == 2
+
+
 def test_secret_key_available_uses_selected_gpg_and_exact_fingerprint(monkeypatch, tmp_path):
     fingerprint = bytes.fromhex("0123456789ABCDEF0123456789ABCDEF01234567")
     encoded = fingerprint.hex().upper()

@@ -25,29 +25,39 @@ def test_same_home_rejected():
         keyrings.homes("/same", "/same")
 
 
-@pytest.mark.parametrize(("trezor_state", "local_state", "expected"), [
-    (b"trezor", b"local", [("/trezor", b"local"), ("/local", b"trezor")]),
-    (b"trezor", b"", [("/local", b"trezor")]),
-    (b"", b"local", [("/trezor", b"local")]),
-])
-def test_sync_both_bootstraps_either_home(
-        monkeypatch, trezor_state, local_state, expected):
-    monkeypatch.setattr(
-        keyrings, "public_state", mock.Mock(side_effect=[trezor_state, local_state])
+def test_subkey_position_requires_exact_fingerprint(monkeypatch):
+    monkeypatch.setattr(keyrings, "metadata", lambda *_: [{
+        "fingerprint": "P" * 40,
+        "subkey_info": {
+            "first": {"fingerprint": "A" * 40},
+            "second": {"fingerprint": "B" * 40},
+        },
+    }])
+
+    assert keyrings.subkey_position("gpg", "/home", " ".join(["BBBB"] * 10)) == (
+        "P" * 40, 2
     )
+    with pytest.raises(ValueError, match="exactly one subkey"):
+        keyrings.subkey_position("gpg", "/home", "P" * 40)
+
+
+@pytest.mark.parametrize(("local_state", "expected"), [
+    (b"local", [("/trezor", b"local"), ("/local", b"trezor")]),
+    (b"", [("/local", b"trezor")]),
+])
+def test_sync_both_bootstraps_local_home(monkeypatch, local_state, expected):
+    export = mock.Mock(return_value=b"trezor")
+    monkeypatch.setattr(keyrings, "export_public", export)
+    state = mock.Mock(return_value=local_state)
+    monkeypatch.setattr(keyrings, "public_state", state)
     imported = mock.Mock()
     monkeypatch.setattr(keyrings, "import_public", imported)
 
-    keyrings.sync_both("gpg", "/trezor", "/local")
+    keyrings.sync_both("gpg", "/trezor", "/local", "FINGERPRINT")
 
     assert [(str(call.args[1]), call.args[2]) for call in imported.call_args_list] == expected
-
-
-def test_sync_both_rejects_two_empty_homes(monkeypatch):
-    monkeypatch.setattr(keyrings, "public_state", mock.Mock(side_effect=[b"", b""]))
-
-    with pytest.raises(KeyError, match="both public keyrings are empty"):
-        keyrings.sync_both("gpg", "/trezor", "/local")
+    export.assert_called_once_with("gpg", "/trezor", "FINGERPRINT")
+    state.assert_called_once_with("gpg", "/local", "FINGERPRINT")
 
 
 @pytest.mark.skipif(
@@ -74,3 +84,25 @@ def test_sync_public_copies_multiple_certificates_and_rejects_empty_source(gnupg
         check=True, stdout=subprocess.PIPE, text=True,
     ).stdout
     assert sum(line.startswith("pub:") for line in listing.splitlines()) == 2
+
+
+@pytest.mark.skipif(not shutil.which("gpg"), reason="GnuPG is not installed")
+def test_sync_both_does_not_copy_unrelated_certificates(gnupg_root):
+    trezor, local = gnupg_root / "trezor", gnupg_root / "local"
+    trezor.mkdir(mode=0o700)
+    local.mkdir(mode=0o700)
+    fingerprints = []
+    for name in ("Selected key", "Unrelated key"):
+        subprocess.run(
+            ["gpg", "--homedir", str(local), "--batch", "--passphrase", "",
+             "--quick-generate-key", name, "ed25519", "cert", "0"],
+            check=True,
+        )
+        fingerprints.append(keyrings.metadata("gpg", local, selector=name)[0]["fingerprint"])
+    keyrings.sync_public("gpg", local, trezor, fingerprints[0])
+
+    keyrings.sync_both("gpg", trezor, local, fingerprints[0])
+
+    assert [key["fingerprint"] for key in keyrings.metadata("gpg", trezor)] == [
+        fingerprints[0]
+    ]
