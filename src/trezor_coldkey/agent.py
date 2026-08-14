@@ -4,19 +4,22 @@ import binascii
 import os
 import socket
 import subprocess
+import sys
 
 from libagent.gpg import keyring
 
-from . import keyrings
+from . import gpgtools, keyrings
 
 
-def _command(sock, command):
-    keyring.sendline(sock, command.encode("ascii"))
+def _command(sock, command, confidential=False):
+    message = command.encode("ascii") if isinstance(command, str) else command
+    keyring.sendline(sock, message, confidential=confidential)
     data = []
     while True:
         line = keyring.recvline(sock)
         if line is None:
-            raise OSError(f"gpg-agent closed during {command!r}")
+            detail = "a confidential command" if confidential else repr(command)
+            raise OSError(f"gpg-agent closed during {detail}")
         if line.startswith(b"D "):
             data.append(keyring.unescape(line[2:]))
         elif line.startswith(b"OK"):
@@ -25,29 +28,56 @@ def _command(sock, command):
             raise OSError(line.decode(errors="replace"))
 
 
-def signer(gpg, selector, homedir):
+def _connect(gpg, homedir):
     env = dict(os.environ, GNUPGHOME=str(homedir))
+    gpgconf = gpgtools.companion(gpg, "gpgconf")
     socket_path = subprocess.run(
-        ["gpgconf", "--list-dirs", "agent-socket"], check=True, env=env,
+        [gpgconf, "--list-dirs", "agent-socket"], check=True, env=env,
         stdout=subprocess.PIPE,
     ).stdout.strip()
-    subprocess.run(["gpg-connect-agent", "/bye"], check=True, env=env,
-                   stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [gpgconf, "--launch", "gpg-agent"], check=True, env=env,
+        stdout=subprocess.DEVNULL,
+    )
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(socket_path)
-    greeting = keyring.recvline(sock)
-    if not greeting or not greeting.startswith(b"OK"):
-        raise OSError(f"invalid gpg-agent greeting: {greeting!r}")
-    if os.environ.get("DISPLAY"):
-        _command(sock, f"OPTION display={os.environ['DISPLAY']}")
     try:
-        ttyname = subprocess.run(
-            ["tty"], check=True, stdout=subprocess.PIPE, text=True,
-        ).stdout.strip()
-    except subprocess.CalledProcessError:
-        ttyname = None
-    if ttyname:
-        _command(sock, f"OPTION ttyname={ttyname}")
+        sock.connect(socket_path)
+        greeting = keyring.recvline(sock)
+        if not greeting or not greeting.startswith(b"OK"):
+            raise OSError(f"invalid gpg-agent greeting: {greeting!r}")
+        if os.environ.get("DISPLAY"):
+            _command(sock, f"OPTION display={os.environ['DISPLAY']}")
+        try:
+            ttyname = os.ttyname(sys.stdin.fileno())
+        except OSError:
+            ttyname = None
+        if ttyname:
+            _command(sock, f"OPTION ttyname={ttyname}")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def change_passphrase(gpg, homedir, keygrip, cache_nonce):
+    """Change one key's passphrase using a cached old passphrase."""
+    with _connect(gpg, homedir) as sock:
+        _command(sock, "SETKEYDESC Coldkey for Trezor local subkey")
+        _command(sock, f"PASSWD --preset --cache-nonce={cache_nonce} {keygrip}")
+
+
+def preset_passphrase(gpg, homedir, cache_ids, passphrase):
+    """Seed the isolated agent cache with the temporary passphrase."""
+    with _connect(gpg, homedir) as sock:
+        for cache_id in cache_ids:
+            command = (
+                f"PRESET_PASSPHRASE {cache_id} -1 ".encode("ascii")
+                + binascii.hexlify(passphrase)
+            )
+            _command(sock, command, confidential=True)
+
+
+def signer(gpg, selector, homedir):
     keys = keyrings.metadata(gpg, homedir, secret=True, selector=selector)
     records = list(keyrings.key_records(keys))
     target = selector.rstrip("!").replace(" ", "").upper()
@@ -56,11 +86,12 @@ def signer(gpg, selector, homedir):
         raise KeyError(f"keygrip not found for {selector}")
 
     def sign(digest):
-        _command(sock, "RESET")
-        _command(sock, "SETKEYDESC Coldkey for Trezor temporary subkey")
-        _command(sock, f"SIGKEY {selected[0]['keygrip']}")
-        _command(sock, f"SETHASH 8 {binascii.hexlify(digest).decode().upper()}")
-        raw = _command(sock, "PKSIGN")
+        with _connect(gpg, homedir) as sock:
+            _command(sock, "RESET")
+            _command(sock, "SETKEYDESC Coldkey for Trezor temporary subkey")
+            _command(sock, f"SIGKEY {selected[0]['keygrip']}")
+            _command(sock, f"SETHASH 8 {binascii.hexlify(digest).decode().upper()}")
+            raw = _command(sock, "PKSIGN")
         parsed, leftover = keyring.parse(raw)
         if leftover:
             raise ValueError("trailing gpg-agent signature data")

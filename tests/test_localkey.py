@@ -76,20 +76,19 @@ def test_private_key_install_removes_partial_file(monkeypatch, tmp_path):
     assert not destination.exists()
 
 
-def test_generated_key_sets_passphrase_for_exact_fingerprint(monkeypatch, tmp_path):
-    run = mock.Mock()
-    monkeypatch.setattr(localkey.subprocess, "run", run)
+def test_generated_key_changes_passphrase_for_exact_keygrip(monkeypatch, tmp_path):
+    change_passphrase = mock.Mock()
+    monkeypatch.setattr(localkey.agent, "change_passphrase", change_passphrase)
     generated = localkey.GeneratedKey(
         public=mock.Mock(), signer=None, private=tmp_path / "private.key",
-        gpg="custom-gpg", home=tmp_path, fingerprint="FINGERPRINT",
+        gpg="custom-gpg", home=tmp_path, cache_nonce="CACHE-NONCE",
     )
+    generated.public.keygrip = "KEYGRIP"
 
     generated.set_passphrase()
 
-    run.assert_called_once_with(
-        ["custom-gpg", "--homedir", str(tmp_path), "--change-passphrase",
-         "FINGERPRINT!"],
-        check=True,
+    change_passphrase.assert_called_once_with(
+        "custom-gpg", tmp_path, "KEYGRIP", "CACHE-NONCE"
     )
 
 
@@ -97,7 +96,15 @@ def test_generated_key_sets_passphrase_for_exact_fingerprint(monkeypatch, tmp_pa
     not shutil.which("gpg") or not shutil.which("gpgconf"),
     reason="GnuPG is not installed",
 )
-def test_generation_and_signing_precede_passphrase_protection(tmp_path):
+@pytest.mark.parametrize(("usage", "algorithm", "final_passphrase"), [
+    ("sign", "ed25519", "disposable test passphrase 7!"),
+    ("encrypt", "cv25519", "disposable test passphrase 7!"),
+    ("auth", "ed25519", "disposable test passphrase 7!"),
+    ("sign", None, "disposable test passphrase 7!"),
+    ("sign", "ed25519", ""),
+])
+def test_temporary_key_is_protected_without_extra_pinentry_prompt(
+        tmp_path, usage, algorithm, final_passphrase):
     log = tmp_path / "pinentry.log"
     pinentry = tmp_path / "pinentry-test"
     pinentry.write_text(
@@ -109,21 +116,42 @@ def test_generation_and_signing_precede_passphrase_protection(tmp_path):
         "    command = line.rstrip('\\n')\n"
         "    print(command, file=log, flush=True)\n"
         "    if command.startswith('GETPIN'):\n"
-        "        print('D disposable test passphrase')\n"
+        f"        print({'D ' + final_passphrase!r})\n"
         "    print('OK', flush=True)\n",
         encoding="utf-8",
     )
     pinentry.chmod(0o755)
 
-    with localkey.generate("gpg", "sign", "ed25519", str(pinentry)) as generated:
-        assert b"protected-private-key" not in generated.private.read_bytes()
-        generated.signer(b"\0" * 32)
+    with localkey.generate("gpg", usage, algorithm, str(pinentry)) as generated:
+        temporary_home = generated.home
+        assert b"protected-private-key" in generated.private.read_bytes()
         assert not log.exists()
 
         generated.set_passphrase()
+        if generated.signer:
+            generated.signer(b"\0" * 32)
 
-        assert b"protected-private-key" in generated.private.read_bytes()
-        assert log.read_text(encoding="utf-8").count("GETPIN") == 2
+        protected = b"protected-private-key" in generated.private.read_bytes()
+        assert protected is bool(final_passphrase)
+        pinentry_log = log.read_text(encoding="utf-8")
+        assert pinentry_log.count("GETPIN") == (2 if final_passphrase else 1)
+        assert ("CONFIRM" in pinentry_log.splitlines()) is (not bool(final_passphrase))
+        assert "max-cache-ttl 60" in (temporary_home / "gpg-agent.conf").read_text()
+    assert not temporary_home.exists()
+
+
+@pytest.mark.skipif(
+    not shutil.which("gpg") or not shutil.which("gpgconf") or not shutil.which("false"),
+    reason="GnuPG or false is not installed",
+)
+def test_temporary_home_is_removed_after_error():
+    with pytest.raises(RuntimeError, match="test failure"):
+        with localkey.generate(
+            "gpg", "sign", "ed25519", shutil.which("false")
+        ) as generated:
+            temporary_home = generated.home
+            raise RuntimeError("test failure")
+    assert not temporary_home.exists()
 
 
 def test_secret_key_available_uses_selected_gpg_and_exact_fingerprint(monkeypatch, tmp_path):

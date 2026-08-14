@@ -81,8 +81,10 @@ trezor-coldkey local-subkey --usage auth PRIMARY_FINGERPRINT
 
 GnuPG chooses each algorithm and the command reports what it created. Use an
 override such as `--algorithm ed25519`, `cv25519`, or `rsa3072` when needed.
-GnuPG invokes Pinentry to set the local private-key passphrase; confirming an
-empty passphrase leaves that subkey unprotected.
+GnuPG invokes Pinentry to set the final local private-key passphrase;
+confirming an empty passphrase leaves that subkey unprotected. Until then, the
+temporary private key is protected with a random internal passphrase. For a
+signing key, the final passphrase is cached briefly for its back-signature.
 
 The preferred policy here is an expiring primary, renewed with the Trezor,
 and non-expiring daily subkeys. Independent subkey expiration is optional:

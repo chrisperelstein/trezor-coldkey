@@ -7,6 +7,8 @@ from pathlib import Path
 
 import gnupg
 
+from . import gpgtools
+
 TREZOR_HOME_ENV = "TREZOR_GNUPGHOME"
 
 
@@ -15,7 +17,7 @@ def trezor_home(explicit=None):
     return Path(value).expanduser().resolve()
 
 
-def local_home(explicit=None):
+def local_home(explicit=None, gpg="gpg"):
     if explicit:
         return Path(explicit).expanduser().resolve()
     if os.environ.get("GNUPGHOME"):
@@ -23,15 +25,19 @@ def local_home(explicit=None):
     env = os.environ.copy()
     env.pop("GNUPGHOME", None)
     result = subprocess.run(
-        ["gpgconf", "--list-dirs", "homedir"], check=True, env=env,
+        [gpgtools.companion(gpg, "gpgconf"), "--list-dirs", "homedir"],
+        check=True, env=env,
         stdout=subprocess.PIPE, text=True,
     )
     return Path(urllib.parse.unquote(result.stdout.strip()))
 
 
-def homes(trezor=None, local=None):
-    result = trezor_home(trezor), local_home(local)
-    if result[0] == result[1]:
+def homes(trezor=None, local=None, gpg="gpg"):
+    result = trezor_home(trezor), local_home(local, gpg)
+    same = result[0] == result[1]
+    if not same and result[0].exists() and result[1].exists():
+        same = result[0].samefile(result[1])
+    if same:
         raise ValueError("the Trezor and local GnuPG homes must differ")
     return result
 

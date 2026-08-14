@@ -70,10 +70,10 @@ practical compatibility rule.
 ```text
 local-subkey
   -> select the Trezor primary by fingerprint or exact UID
-  -> generate an unprotected key in a temporary GnuPG home
+  -> generate an encrypted key in a temporary GnuPG home
   -> extract its public packet and keygrip
+  -> replace the temporary passphrase with the user's choice
   -> have the subkey and Trezor primary sign the binding
-  -> ask GnuPG to set the private-key passphrase
   -> import the public binding into the regular home
   -> install and verify the private key there
   -> import the public binding into the Trezor home
@@ -84,10 +84,14 @@ encryption keys, the temporary home needs a disposable Ed25519 primary because
 GnuPG cannot make cv25519 a primary key. Only the requested encryption subkey
 is retained.
 
-The private key is unprotected only inside the mode-`0700` temporary home.
-Coldkey completes its signatures before asking GnuPG and Pinentry to set the
-final passphrase, if any, so signing subkeys do not prompt again for their
-embedded back-signature. This passphrase is unrelated to the Trezor passphrase.
+`TemporaryDirectory` creates the mode-`0700` temporary home and removes it on
+exit, including errors. Because its storage may be disk-backed and abrupt
+termination can prevent cleanup, private keys are also encrypted with a random
+temporary passphrase. An isolated `gpg-agent` holds that passphrase while the
+private key is reprotected with the user's choice. The agent has a 60-second
+maximum cache lifetime so a signing subkey can immediately make its
+back-signature. Cleanup kills the agent and overwrites the temporary buffer.
+
 Pinentry selection follows `trezor-agent`: an explicit `--pinentry-program`,
 its configured Pinentry, then `pinentry` on `PATH`. GnuPG may also leave the
 key unprotected if the user confirms an empty passphrase.
@@ -121,7 +125,8 @@ gpg --homedir TREZOR_HOME ...
 
 It never touches the regular home. Before and after the command, it exports
 the Trezor public keyring. If the exports differ, it reminds the user to run
-`trezor-coldkey sync`.
+`trezor-coldkey sync`. Forwarded `--homedir` and `--agent-program` options are
+rejected; use ordinary `gpg` when another home or agent is intended.
 
 This detects changes without trying to classify every GnuPG command. It does
 not detect newer state already waiting in the regular home, so users must sync

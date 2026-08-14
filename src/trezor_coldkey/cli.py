@@ -4,7 +4,6 @@ import argparse
 import functools
 import io
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -14,9 +13,10 @@ from pathlib import Path
 
 from libagent import util
 from libagent.device import trezor, ui
-from libagent.gpg import client, decode, keyring, protocol
+from libagent.gpg import agent as gpg_agent
+from libagent.gpg import decode, keyring
 
-from . import __version__, keyrings, localkey, openpgp
+from . import __version__, gpgtools, keyrings, localkey, openpgp
 
 
 def _gpg():
@@ -29,14 +29,6 @@ def _trezor_gpg():
     if not executable.is_file():
         raise FileNotFoundError(f"bundled trezor-gpg executable not found: {executable}")
     return str(executable)
-
-
-def _gpgconf(gpg):
-    executable = Path(gpg).with_name("gpgconf")
-    result = str(executable) if executable.is_file() else shutil.which("gpgconf")
-    if result is None:
-        raise FileNotFoundError("gpgconf not found")
-    return result
 
 
 def _regular_agent_binary(gpgconf):
@@ -54,7 +46,7 @@ def _regular_agent_binary(gpgconf):
 @contextmanager
 def _regular_agent_command(gpg, home):
     """Build a regular-agent command and stop either agent around its use."""
-    gpgconf = _gpgconf(gpg)
+    gpgconf = gpgtools.companion(gpg, "gpgconf")
     command = [
         gpg, "--homedir", str(home),
         "--agent-program", _regular_agent_binary(gpgconf),
@@ -80,8 +72,8 @@ def _quiet_run(command, input_bytes=None):
         raise
 
 
-def _homes(args):
-    return keyrings.homes(args.homedir, args.local_gnupghome)
+def _homes(args, gpg):
+    return keyrings.homes(args.homedir, args.local_gnupghome, gpg)
 
 
 def _creation_time(value):
@@ -109,15 +101,28 @@ def _primary(gpg, home, selector=None):
         raise ValueError("select exactly one primary key")
     if not matches[0]["uids"]:
         raise ValueError("selected primary key has no user ID")
-    return matches[0]["fingerprint"], matches[0]["uids"][0]
+    return matches[0]["fingerprint"]
+
+
+def _hardware_signer(device, primary_bytes):
+    """Use upstream's keygrip matching to find the Trezor identity."""
+    primary = next(
+        packet for packet in decode.parse_packets(io.BytesIO(primary_bytes))
+        if packet["type"] == "pubkey"
+    )
+    handler = gpg_agent.Handler(device=device, pubkey_bytes=primary_bytes)
+    identity = handler.get_identity(util.hexlify(primary["keygrip"]))
+    return functools.partial(handler.client.sign, identity=identity)
 
 
 def init(args):
-    trezor_home, local_home = _homes(args)
+    gpg = _gpg()
+    trezor_home, local_home = _homes(args, gpg)
     trezor_gpg = _trezor_gpg()
+    creation_time = _creation_time(args.time)
     command = [
         trezor_gpg, "init", "--homedir", str(trezor_home),
-        "--time", str(_creation_time(args.time)),
+        "--time", str(creation_time),
     ]
     if args.curve:
         command.extend(["--ecdsa-curve", args.curve])
@@ -125,30 +130,26 @@ def init(args):
     env = os.environ.copy()
     env["PATH"] = str(Path(trezor_gpg).parent) + os.pathsep + env.get("PATH", "")
     subprocess.run(command, check=True, env=env)
-    fingerprint, _ = _primary(_gpg(), trezor_home, args.user_id)
-    keyrings.sync_public(_gpg(), trezor_home, local_home, fingerprint)
+    fingerprint = _primary(gpg, trezor_home, args.user_id)
+    print(f"creation time: {creation_time}")
+    print(f"fingerprint: {fingerprint}")
+    keyrings.sync_public(gpg, trezor_home, local_home, fingerprint)
 
 
 def local_subkey(args):
-    trezor_home, local_home = _homes(args)
     gpg = _gpg()
-    fingerprint, user_id = _primary(gpg, trezor_home, args.primary)
+    trezor_home, local_home = _homes(args, gpg)
+    fingerprint = _primary(gpg, trezor_home, args.primary)
     primary_bytes = keyrings.export_public(gpg, trezor_home, fingerprint)
-    primary = next(packet for packet in decode.parse_packets(io.BytesIO(primary_bytes))
-                   if packet["type"] == "pubkey")
-    identity = client.create_identity(
-        user_id=user_id, curve_name=protocol.get_curve_name_by_oid(primary["curve_oid"])
-    )
     trezor.Trezor.ui = ui.UI(device_type=trezor.Trezor, config=vars(args))
-    hardware = client.Client(device=trezor.Trezor())
-    hardware_signer = functools.partial(hardware.sign, identity=identity)
+    hardware_signer = _hardware_signer(trezor.Trezor(), primary_bytes)
     flags = {"sign": 2, "encrypt": 12, "auth": 32}[args.usage]
     with localkey.generate(gpg, args.usage, args.algorithm, args.pinentry_program) as generated:
+        generated.set_passphrase()
         certificate = openpgp.bind_subkey(
             primary_bytes, generated.public, hardware_signer, flags,
             subkey_signer=generated.signer, expiration=args.expire,
         )
-        generated.set_passphrase()
         destination = local_home / "private-keys-v1.d" / generated.private.name
         subprocess.run([gpg, "--homedir", str(local_home), "--import"],
                        check=True, input=certificate)
@@ -170,6 +171,11 @@ def run_gpg(args):
         raise ValueError("gpg requires GnuPG arguments")
     gpg = _gpg()
     trezor_home = keyrings.trezor_home(args.homedir)
+    restricted = ("--homedir", "--agent-program")
+    if any(
+            argument == option or argument.startswith(option + "=")
+            for argument in args.gpg_arguments for option in restricted):
+        raise ValueError("gpg cannot override the Trezor home or agent")
     before = keyrings.public_state(gpg, trezor_home)
     try:
         result = subprocess.run(
@@ -214,7 +220,7 @@ def forget_key(args):
     """Remove one public certificate from the Trezor administration home."""
     gpg = _gpg()
     home = keyrings.trezor_home(args.homedir)
-    fingerprint, _user_id = _primary(gpg, home, args.primary)
+    fingerprint = _primary(gpg, home, args.primary)
     if args.primary.replace(" ", "").upper() != fingerprint:
         raise ValueError("forget-key requires the full primary fingerprint")
     with _regular_agent_command(gpg, home) as gpg_command:
@@ -234,9 +240,9 @@ def forget_key(args):
 
 
 def sync(args):
-    trezor_home, local_home = _homes(args)
     gpg = _gpg()
-    fingerprint, _user_id = _primary(gpg, trezor_home, args.primary)
+    trezor_home, local_home = _homes(args, gpg)
+    fingerprint = _primary(gpg, trezor_home, args.primary)
     keyrings.sync_both(gpg, trezor_home, local_home, fingerprint)
 
 

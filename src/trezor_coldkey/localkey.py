@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -15,7 +16,7 @@ from pathlib import Path
 from libagent import util
 from libagent.gpg import keyring
 
-from . import agent, keyrings
+from . import agent, gpgtools, keyrings
 
 
 def expiration(value):
@@ -78,14 +79,12 @@ class GeneratedKey:
     private: Path
     gpg: str
     home: Path
-    fingerprint: str
+    cache_nonce: str
 
     def set_passphrase(self):
         """Ask GnuPG to set or explicitly omit the private-key passphrase."""
-        subprocess.run(
-            [self.gpg, "--homedir", str(self.home), "--change-passphrase",
-             f"{self.fingerprint}!"],
-            check=True,
+        agent.change_passphrase(
+            self.gpg, self.home, self.public.keygrip, self.cache_nonce
         )
 
 
@@ -122,59 +121,72 @@ def generate(gpg, usage, algorithm=None, pinentry_program=None):
         home = Path(raw_home)
         home.chmod(0o700)
         (home / "gpg-agent.conf").write_text(
-            f"pinentry-program {pinentry(pinentry_program)}\n", encoding="utf-8"
+            "allow-preset-passphrase\n"
+            "max-cache-ttl 60\n"
+            f"pinentry-program {pinentry(pinentry_program)}\n",
+            encoding="utf-8",
         )
         name = "Coldkey for Trezor temporary local key"
+        temporary_passphrase = bytearray(secrets.token_hex(32), "ascii")
+        temporary_passphrase.append(ord("\n"))
+        cache_nonce = "trezor-coldkey:" + secrets.token_hex(12)
         generate_command = [
             gpg, "--homedir", raw_home, "--batch", "--pinentry-mode", "loopback",
-            "--passphrase", "",
+            "--passphrase-fd", "0",
         ]
-        if usage == "encrypt" and not algorithm.lower().startswith("rsa"):
-            subprocess.run(
-                generate_command + [
-                    "--quick-generate-key", name, "ed25519", "cert", "0",
-                ],
-                check=True,
-            )
-            listing = keyrings.metadata(gpg, raw_home, selector=name)
-            primary = listing[0]["fingerprint"]
-            subprocess.run(
-                generate_command + [
-                    "--quick-add-key", primary, algorithm, key_usage, "0",
-                ],
-                check=True,
-            )
-            tag = 14
-        else:
-            subprocess.run(
-                generate_command + [
-                    "--quick-generate-key", name, algorithm, key_usage, "0",
-                ],
-                check=True,
-            )
-            tag = 6
-        listing = keyrings.metadata(gpg, raw_home, secret=True, selector=name)
-        record = list(keyrings.key_records(listing))[-1]
-        fingerprint, grip = record["fingerprint"], record["keygrip"]
-        exported = subprocess.run(
-            [gpg, "--homedir", raw_home, "--export", name], check=True,
-            stdout=subprocess.PIPE,
-        ).stdout
-        body = next(
-            (body for packet_tag, body in _packets(exported) if packet_tag == tag),
-            None,
-        )
-        if body is None:
-            raise ValueError("generated public-key packet not found")
-        public = PublicKey(body, grip, _algorithm(record))
-        signer = agent.signer(gpg, f"{fingerprint}!", home) if usage == "sign" else None
-        private = home / "private-keys-v1.d" / f"{grip.upper()}.key"
         try:
-            yield GeneratedKey(public, signer, private, gpg, home, fingerprint)
-        finally:
-            subprocess.run(
-                ["gpgconf", "--homedir", raw_home, "--kill", "gpg-agent"], check=False,
+            if usage == "encrypt" and not algorithm.lower().startswith("rsa"):
+                subprocess.run(
+                    generate_command + [
+                        "--quick-generate-key", name, "ed25519", "cert", "0",
+                    ],
+                    check=True, input=temporary_passphrase,
+                )
+                listing = keyrings.metadata(gpg, raw_home, selector=name)
+                primary = listing[0]["fingerprint"]
+                subprocess.run(
+                    generate_command + [
+                        "--quick-add-key", primary, algorithm, key_usage, "0",
+                    ],
+                    check=True, input=temporary_passphrase,
+                )
+                tag = 14
+            else:
+                subprocess.run(
+                    generate_command + [
+                        "--quick-generate-key", name, algorithm, key_usage, "0",
+                    ],
+                    check=True, input=temporary_passphrase,
+                )
+                tag = 6
+            listing = keyrings.metadata(gpg, raw_home, secret=True, selector=name)
+            record = list(keyrings.key_records(listing))[-1]
+            fingerprint, grip = record["fingerprint"], record["keygrip"]
+            temporary_passphrase.pop()
+            agent.preset_passphrase(
+                gpg, home, [cache_nonce], temporary_passphrase
             )
+            exported = subprocess.run(
+                [gpg, "--homedir", raw_home, "--export", name], check=True,
+                stdout=subprocess.PIPE,
+            ).stdout
+            body = next(
+                (body for packet_tag, body in _packets(exported) if packet_tag == tag),
+                None,
+            )
+            if body is None:
+                raise ValueError("generated public-key packet not found")
+            public = PublicKey(body, grip, _algorithm(record))
+            signer = agent.signer(
+                gpg, f"{fingerprint}!", home
+            ) if usage == "sign" else None
+            private = home / "private-keys-v1.d" / f"{grip.upper()}.key"
+            yield GeneratedKey(public, signer, private, gpg, home, cache_nonce)
+        finally:
+            try:
+                gpgtools.kill_agent(gpg, raw_home)
+            finally:
+                temporary_passphrase[:] = b"\0" * len(temporary_passphrase)
 
 
 def install_private(source, destination):

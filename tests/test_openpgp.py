@@ -111,11 +111,16 @@ def test_bound_subkey_works_with_regular_agent(gnupg_root, algorithm):
     not shutil.which("gpg") or not shutil.which("gpgconf"),
     reason="GnuPG is not installed",
 )
-def test_bound_cv25519_subkey_encrypts_with_regular_agent(gnupg_root):
+@pytest.mark.parametrize(("algorithm", "secondary"), [
+    ("cv25519", True),
+    ("rsa2048", False),
+])
+def test_bound_encryption_subkey_works_with_regular_agent(
+        gnupg_root, algorithm, secondary):
     source, destination = gnupg_root / "source", gnupg_root / "destination"
     source.mkdir(mode=0o700)
     destination.mkdir(mode=0o700)
-    subkey, _ = _generated_key(source, "cv25519", "encr", secondary=True)
+    subkey, _ = _generated_key(source, algorithm, "encr", secondary=secondary)
     primary, primary_signer = _fake_primary(subkey.created - 1)
     certificate = openpgp.bind_subkey(primary, subkey, primary_signer, 12)
     _install_private(source, destination, subkey, certificate)

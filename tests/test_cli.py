@@ -1,3 +1,4 @@
+import functools
 import shutil
 import subprocess
 from contextlib import contextmanager
@@ -6,8 +7,11 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from libagent import formats
+from libagent.device.fake_device import FakeDevice
+from libagent.gpg import client, encode, protocol
 
-from trezor_coldkey import cli
+from trezor_coldkey import cli, localkey
 
 
 @contextmanager
@@ -40,11 +44,10 @@ def test_primary_preserves_unusual_uid(gnupg_root):
         check=True,
     )
 
-    fingerprint, selected_uid = cli._primary("gpg", home, user_id)
-    assert selected_uid == user_id
+    fingerprint = cli._primary("gpg", home, user_id)
     spaced = " ".join(fingerprint[index:index + 4]
                       for index in range(0, len(fingerprint), 4))
-    assert cli._primary("gpg", home, spaced) == (fingerprint, user_id)
+    assert cli._primary("gpg", home, spaced) == fingerprint
 
 
 def test_primary_rejects_key_without_uid(monkeypatch):
@@ -66,7 +69,7 @@ def test_primary_requires_selection_when_home_has_multiple_keys(monkeypatch):
 
     with pytest.raises(ValueError, match="exactly one primary"):
         cli._primary("gpg", Path("/keys"))
-    assert cli._primary("gpg", Path("/keys"), "B" * 40) == ("B" * 40, "Second")
+    assert cli._primary("gpg", Path("/keys"), "B" * 40) == "B" * 40
 
 
 def test_commands_are_exposed():
@@ -84,12 +87,19 @@ def test_commands_are_exposed():
     assert cli.parse_args(["sync", "fingerprint"]).primary == "fingerprint"
 
 
-def test_gpg_arguments_are_forwarded_verbatim():
-    args = cli.parse_args([
-        "--homedir", "/trezor", "gpg", "--homedir", "/not-a-wrapper-option",
-    ])
-    assert args.homedir == "/trezor"
-    assert args.gpg_arguments == ["--homedir", "/not-a-wrapper-option"]
+@pytest.mark.parametrize("arguments", [
+    ["--homedir", "/other"],
+    ["--homedir=/other"],
+    ["--agent-program", "/other/agent"],
+    ["--agent-program=/other/agent"],
+])
+def test_gpg_rejects_home_and_agent_overrides(monkeypatch, arguments):
+    args = cli.parse_args(["gpg"] + arguments)
+    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
+    monkeypatch.setattr(cli.keyrings, "trezor_home", lambda _: Path("/trezor"))
+
+    with pytest.raises(ValueError, match="cannot override"):
+        cli.run_gpg(args)
 
 
 def test_gpg_help_stays_in_trezor_home_without_sync(monkeypatch):
@@ -120,7 +130,7 @@ def test_gpg_warns_when_trezor_public_state_changes(monkeypatch, capsys):
 
 
 def test_regular_agent_command_stops_agent_before_and_after(monkeypatch):
-    monkeypatch.setattr(cli, "_gpgconf", lambda _: "gpgconf")
+    monkeypatch.setattr(cli.gpgtools, "companion", lambda *_: "gpgconf")
     monkeypatch.setattr(cli, "_regular_agent_binary", lambda _: "/usr/bin/gpg-agent")
     run = mock.Mock()
     monkeypatch.setattr(cli.subprocess, "run", run)
@@ -162,7 +172,7 @@ def test_sync_selects_one_primary_certificate(monkeypatch):
         "sync", "PRIMARY",
     ])
     monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
-    monkeypatch.setattr(cli, "_primary", lambda *_: ("FINGERPRINT", "John Doe"))
+    monkeypatch.setattr(cli, "_primary", lambda *_: "FINGERPRINT")
     sync_both = mock.Mock()
     monkeypatch.setattr(cli.keyrings, "sync_both", sync_both)
 
@@ -177,7 +187,7 @@ def test_forget_key_uses_regular_agent(monkeypatch, capsys):
     fingerprint = "F" * 40
     args = cli.parse_args(["--homedir", "/trezor", "forget-key", fingerprint])
     monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
-    primary = mock.Mock(side_effect=[(fingerprint, "Old UID"), ValueError("not found")])
+    primary = mock.Mock(side_effect=[fingerprint, ValueError("not found")])
     monkeypatch.setattr(cli, "_primary", primary)
     monkeypatch.setattr(cli, "_regular_agent_command", regular_agent)
     quiet_run = mock.Mock()
@@ -281,7 +291,7 @@ def test_quiet_run_replays_gpg_diagnostics(monkeypatch, capsys):
     assert capsys.readouterr().err == "gpg: failed\n"
 
 
-def test_init_places_curve_without_splitting_homedir(monkeypatch):
+def test_init_places_curve_without_splitting_homedir(monkeypatch, capsys):
     args = cli.parse_args([
         "--homedir", "/trezor", "--local-gnupghome", "/daily",
         "init", "John Doe", "--time", "1", "--curve", "ed25519",
@@ -290,7 +300,7 @@ def test_init_places_curve_without_splitting_homedir(monkeypatch):
     monkeypatch.setattr(cli.subprocess, "run", run)
     monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
     monkeypatch.setattr(cli, "_trezor_gpg", lambda: "/venv/bin/trezor-gpg")
-    monkeypatch.setattr(cli, "_primary", lambda *_: ("FINGERPRINT", "John Doe"))
+    monkeypatch.setattr(cli, "_primary", lambda *_: "FINGERPRINT")
     sync_public = mock.Mock()
     monkeypatch.setattr(cli.keyrings, "sync_public", sync_public)
 
@@ -304,6 +314,36 @@ def test_init_places_curve_without_splitting_homedir(monkeypatch):
     sync_public.assert_called_once_with(
         "gpg", Path("/trezor"), Path("/daily"), "FINGERPRINT"
     )
+    assert capsys.readouterr().out == (
+        "creation time: 1\nfingerprint: FINGERPRINT\n"
+    )
+
+
+def test_hardware_signer_matches_identity_across_all_uids():
+    identity = client.create_identity(
+        user_id="Original identity", curve_name=formats.CURVE_NIST256
+    )
+    hardware = client.Client(FakeDevice())
+    public = protocol.PublicKey(
+        formats.CURVE_NIST256, 1, hardware.pubkey(identity)
+    )
+    certificate = encode.create_primary(
+        "Original identity", public,
+        functools.partial(hardware.sign, identity=identity),
+    )
+    packets = list(localkey._packets(certificate))
+    certificate = (
+        protocol.packet(*packets[0])
+        + protocol.packet(13, b"Wrong identity first")
+        + b"".join(protocol.packet(*packet) for packet in packets[1:])
+    )
+
+    device = FakeDevice()
+    device.ui = mock.Mock()
+    signer = cli._hardware_signer(device, certificate)
+    digest = b"\0" * 32
+
+    assert signer(digest=digest) == hardware.sign(identity=identity, digest=digest)
 
 
 def test_local_subkey_removes_incompatible_private_key_before_trezor_import(
@@ -323,19 +363,17 @@ def test_local_subkey_removes_incompatible_private_key_before_trezor_import(
         ui = None
 
     args = cli.parse_args(["local-subkey", "PRIMARY"])
-    monkeypatch.setattr(cli, "_homes", lambda _: (trezor_home, local_home))
+    monkeypatch.setattr(cli, "_homes", lambda *_: (trezor_home, local_home))
     monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
-    monkeypatch.setattr(cli, "_primary", lambda *_: ("PRIMARY", "John Doe / Test"))
+    monkeypatch.setattr(cli, "_primary", lambda *_: "PRIMARY")
     monkeypatch.setattr(cli.keyrings, "export_public", lambda *_: b"primary")
     monkeypatch.setattr(
         cli.decode, "parse_packets",
         lambda _: iter([{"type": "pubkey", "curve_oid": b"curve"}]),
     )
-    monkeypatch.setattr(cli.protocol, "get_curve_name_by_oid", lambda _: "ed25519")
-    monkeypatch.setattr(cli.client, "create_identity", lambda **_: object())
     monkeypatch.setattr(cli.trezor, "Trezor", Device)
     monkeypatch.setattr(cli.ui, "UI", lambda **_: object())
-    monkeypatch.setattr(cli.client, "Client", lambda **_: mock.Mock())
+    monkeypatch.setattr(cli, "_hardware_signer", lambda *_: mock.Mock())
     monkeypatch.setattr(cli.localkey, "generate", generated)
     monkeypatch.setattr(cli.openpgp, "bind_subkey", lambda *_, **__: b"certificate")
     monkeypatch.setattr(cli.localkey, "secret_key_available", lambda *_: False)

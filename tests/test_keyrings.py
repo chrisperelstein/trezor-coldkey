@@ -25,6 +25,16 @@ def test_same_home_rejected():
         keyrings.homes("/same", "/same")
 
 
+def test_same_existing_directory_rejected_by_identity(monkeypatch, tmp_path):
+    trezor, local = tmp_path / "trezor", tmp_path / "local"
+    trezor.mkdir()
+    local.mkdir()
+    monkeypatch.setattr(type(trezor), "samefile", lambda *_: True)
+
+    with pytest.raises(ValueError):
+        keyrings.homes(trezor, local)
+
+
 def test_subkey_position_requires_exact_fingerprint(monkeypatch):
     monkeypatch.setattr(keyrings, "metadata", lambda *_: [{
         "fingerprint": "P" * 40,
