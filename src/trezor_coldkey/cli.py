@@ -13,8 +13,7 @@ from pathlib import Path
 
 from libagent import util
 from libagent.device import trezor, ui
-from libagent.gpg import agent as gpg_agent
-from libagent.gpg import decode, keyring
+from libagent.gpg import client, decode, keyring, protocol
 
 from . import __version__, gpgtools, keyrings, localkey, openpgp
 
@@ -110,9 +109,21 @@ def _hardware_signer(device, primary_bytes):
         packet for packet in decode.parse_packets(io.BytesIO(primary_bytes))
         if packet["type"] == "pubkey"
     )
-    handler = gpg_agent.Handler(device=device, pubkey_bytes=primary_bytes)
-    identity = handler.get_identity(util.hexlify(primary["keygrip"]))
-    return functools.partial(handler.client.sign, identity=identity)
+    primary, user_ids = decode.load_by_keygrip(primary_bytes, primary["keygrip"])
+    keygrip = primary["keygrip"]
+    curve = protocol.get_curve_name_by_oid(primary["curve_oid"])
+    hardware = client.Client(device=device)
+    for user_id in user_ids:
+        identity = client.create_identity(
+            user_id=user_id["value"].decode("utf-8"), curve_name=curve
+        )
+        public = protocol.PublicKey(
+            curve_name=curve, created=primary["created"],
+            verifying_key=hardware.pubkey(identity=identity),
+        )
+        if public.keygrip() == keygrip and public.key_id() == primary["key_id"]:
+            return functools.partial(hardware.sign, identity=identity)
+    raise KeyError(util.hexlify(keygrip))
 
 
 def init(args):

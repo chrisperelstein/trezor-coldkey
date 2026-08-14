@@ -339,11 +339,13 @@ def test_hardware_signer_matches_identity_across_all_uids():
     )
 
     device = FakeDevice()
-    device.ui = mock.Mock()
+    options_getter = mock.Mock()
+    device.ui = mock.Mock(options_getter=options_getter)
     signer = cli._hardware_signer(device, certificate)
     digest = b"\0" * 32
 
     assert signer(digest=digest) == hardware.sign(identity=identity, digest=digest)
+    assert device.ui.options_getter is options_getter
 
 
 def test_local_subkey_removes_incompatible_private_key_before_trezor_import(
