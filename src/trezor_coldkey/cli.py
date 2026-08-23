@@ -180,8 +180,14 @@ def local_subkey(args):
 
 
 def run_gpg(args):
-    if not args.gpg_arguments:
-        raise ValueError("gpg requires GnuPG arguments")
+    if args.gpg_arguments in ([], ["-h"], ["--help"]):
+        print(
+            "usage: trezor-coldkey gpg GPG_ARGUMENTS...\n\n"
+            "Run GnuPG against the Trezor administration home and agent.\n"
+            "All remaining arguments are passed to GnuPG. If the public keyring\n"
+            "changes, Coldkey tells you to run `trezor-coldkey sync`."
+        )
+        return 0
     gpg = _gpg()
     trezor_home = keyrings.trezor_home(args.homedir)
     restricted = ("--homedir", "--agent-program")

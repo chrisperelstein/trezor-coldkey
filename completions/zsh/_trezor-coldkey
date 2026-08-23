@@ -1,0 +1,62 @@
+#compdef trezor-coldkey
+
+local context state state_descr line
+typeset -A opt_args
+
+_arguments -C \
+  '(-h --help)'{-h,--help}'[show help and exit]' \
+  '--version[show version and exit]' \
+  '--homedir=[Trezor administration home]:directory:_directories' \
+  '--local-gnupghome=[regular GnuPG home]:directory:_directories' \
+  '1:command:->command' \
+  '*::argument:->arguments'
+
+case $state in
+  command)
+    _values 'command' \
+      'init:create the Trezor primary and encryption subkey' \
+      'local-subkey:create an ordinary daily subkey' \
+      'gpg:run GnuPG against the Trezor home' \
+      'forget-subkey:remove a public subkey from the Trezor home' \
+      'forget-key:remove a public certificate from the Trezor home' \
+      'sync:merge one public certificate between both homes'
+    ;;
+  arguments)
+    case $line[1] in
+      init)
+        _arguments \
+          '(-h --help)'{-h,--help}'[show help and exit]' \
+          '--time=[positive Unix creation timestamp]:timestamp:' \
+          '--curve=[primary-key curve]:curve:' \
+          '1:user ID:'
+        ;;
+      local-subkey)
+        _arguments \
+          '(-h --help)'{-h,--help}'[show help and exit]' \
+          '--usage=[subkey capability]:usage:(sign encrypt auth)' \
+          '--algorithm=[GnuPG key algorithm]:algorithm:' \
+          '--expire=[subkey lifetime]:expiration:' \
+          '--pinentry-program=[Pinentry executable]:executable:_commands' \
+          '1:primary fingerprint:'
+        ;;
+      forget-subkey)
+        _arguments \
+          '(-h --help)'{-h,--help}'[show help and exit]' \
+          '1:subkey fingerprint:'
+        ;;
+      forget-key)
+        _arguments \
+          '(-h --help)'{-h,--help}'[show help and exit]' \
+          '1:primary fingerprint:'
+        ;;
+      sync)
+        _arguments \
+          '(-h --help)'{-h,--help}'[show help and exit]' \
+          '1:primary fingerprint:'
+        ;;
+      gpg)
+        _message 'GnuPG argument'
+        ;;
+    esac
+    ;;
+esac

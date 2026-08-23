@@ -108,5 +108,9 @@ Or install the current GitHub version directly:
 pipx install "git+https://github.com/chrisperelstein/trezor-coldkey.git"
 ```
 
+The wheel includes `trezor-coldkey(1)` and completions for Bash, Zsh, and
+Fish. pipx 1.16.4 or newer exposes the completion files in its shared-data
+directory; Zsh may also need that directory added to `fpath`.
+
 PyPI does not accept direct Git dependencies. The first PyPI release therefore
 depends on an upstream `libagent` release containing the host-passphrase fixes.

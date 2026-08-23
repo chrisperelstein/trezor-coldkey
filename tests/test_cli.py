@@ -102,18 +102,15 @@ def test_gpg_rejects_home_and_agent_overrides(monkeypatch, arguments):
         cli.run_gpg(args)
 
 
-def test_gpg_help_stays_in_trezor_home_without_sync(monkeypatch):
-    args = cli.parse_args(["gpg", "--help"])
-    run = mock.Mock(return_value=mock.Mock(returncode=0))
-    monkeypatch.setattr(cli.subprocess, "run", run)
-    monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
-    monkeypatch.setattr(cli.keyrings, "trezor_home", lambda _: Path("/trezor"))
-    public_state = mock.Mock(return_value=b"same")
-    monkeypatch.setattr(cli.keyrings, "public_state", public_state)
+@pytest.mark.parametrize("arguments", [[], ["-h"], ["--help"]])
+def test_gpg_help_is_local(monkeypatch, capsys, arguments):
+    args = cli.parse_args(["gpg"] + arguments)
+    gpg = mock.Mock(side_effect=AssertionError("GnuPG should not run"))
+    monkeypatch.setattr(cli, "_gpg", gpg)
 
     assert cli.run_gpg(args) == 0
-    run.assert_called_once_with(["gpg", "--homedir", "/trezor", "--help"], check=True)
-    assert public_state.call_count == 2
+    assert "Run GnuPG against the Trezor administration home" in capsys.readouterr().out
+    gpg.assert_not_called()
 
 
 def test_gpg_warns_when_trezor_public_state_changes(monkeypatch, capsys):

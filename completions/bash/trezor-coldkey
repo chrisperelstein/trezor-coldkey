@@ -1,0 +1,51 @@
+_trezor_coldkey()
+{
+    local cur prev command word
+    cur=${COMP_WORDS[COMP_CWORD]}
+    prev=${COMP_WORDS[COMP_CWORD-1]}
+
+    for word in "${COMP_WORDS[@]:1}"; do
+        case $word in
+            init|local-subkey|gpg|forget-subkey|forget-key|sync)
+                command=$word
+                break
+                ;;
+        esac
+    done
+
+    case $prev in
+        --homedir|--local-gnupghome)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return
+            ;;
+        --pinentry-program)
+            COMPREPLY=( $(compgen -c -- "$cur") )
+            return
+            ;;
+        --usage)
+            COMPREPLY=( $(compgen -W 'sign encrypt auth' -- "$cur") )
+            return
+            ;;
+    esac
+
+    case $command in
+        '')
+            COMPREPLY=( $(compgen -W \
+                '--help --version --homedir --local-gnupghome init local-subkey gpg forget-subkey forget-key sync' \
+                -- "$cur") )
+            ;;
+        init)
+            COMPREPLY=( $(compgen -W '--help --time --curve' -- "$cur") )
+            ;;
+        local-subkey)
+            COMPREPLY=( $(compgen -W \
+                '--help --usage --algorithm --expire --pinentry-program' \
+                -- "$cur") )
+            ;;
+        forget-subkey|forget-key|sync)
+            COMPREPLY=( $(compgen -W '--help' -- "$cur") )
+            ;;
+    esac
+}
+
+complete -F _trezor_coldkey trezor-coldkey

@@ -47,6 +47,12 @@ Upstream = "https://github.com/romanz/trezor-agent"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/bash-completion/completions" = ["completions/bash/trezor-coldkey"]
+"share/fish/vendor_completions.d" = ["completions/fish/trezor-coldkey.fish"]
+"share/man/man1" = ["man/trezor-coldkey.1"]
+"share/zsh/site-functions" = ["completions/zsh/_trezor-coldkey"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

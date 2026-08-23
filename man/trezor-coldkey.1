@@ -1,0 +1,200 @@
+.TH TREZOR-COLDKEY 1 "2026-08-23" "trezor-coldkey" "User Commands"
+.SH NAME
+trezor-coldkey \- manage a cold Trezor OpenPGP primary and daily subkeys
+.SH SYNOPSIS
+.B trezor-coldkey
+.RI [ options ]
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+.B trezor-coldkey
+keeps Trezor-backed OpenPGP administration separate from daily GnuPG use.
+The Trezor administration home contains the deterministic keys derived by
+.BR trezor-gpg .
+The regular GnuPG home contains local private subkeys and smartcard stubs.
+.PP
+Ordinary signing, encryption, and authentication continue to use
+.BR gpg (1).
+Commands that need the Trezor certification key use this program.
+.SH GLOBAL OPTIONS
+.TP
+.B \-h, \-\-help
+Show command help and exit.
+.TP
+.B \-\-version
+Show the program version and exit.
+.TP
+.BI \-\-homedir " directory"
+Use
+.I directory
+as the Trezor administration home instead of
+.B TREZOR_GNUPGHOME
+or
+.IR ~/.gnupg/trezor .
+.TP
+.BI \-\-local-gnupghome " directory"
+Use
+.I directory
+as the regular GnuPG home instead of
+.B GNUPGHOME
+or GnuPG's configured default.
+.SH COMMANDS
+.SS init
+.B trezor-coldkey
+.RI [ global-options ]
+.B init
+.RI [ \-\-time " timestamp" ]
+.RI [ \-\-curve " curve" ]
+.I user-id
+.PP
+Create the deterministic Trezor primary certificate and encryption subkey,
+then copy the public certificate to the regular GnuPG home.
+.TP
+.BI \-\-time " timestamp"
+Use a positive OpenPGP v4 Unix creation timestamp. The default is the current
+time.
+.TP
+.BI \-\-curve " curve"
+Pass the primary-key curve to
+.BR trezor-gpg .
+.SS local-subkey
+.B trezor-coldkey
+.RI [ global-options ]
+.B local-subkey
+.RI [ \-\-usage " usage" ]
+.RI [ \-\-algorithm " algorithm" ]
+.RI [ \-\-expire " expiration" ]
+.RI [ \-\-pinentry-program " path" ]
+.I primary-fingerprint
+.PP
+Generate a private subkey using the regular GnuPG agent, bind it to the
+Trezor primary, and install it in the regular GnuPG home.
+.TP
+.BI \-\-usage " usage"
+Set the capability to
+.BR sign ,
+.BR encrypt ,
+or
+.BR auth .
+The default is
+.BR sign .
+.TP
+.BI \-\-algorithm " algorithm"
+Pass a GnuPG key algorithm such as
+.BR ed25519 ,
+.BR cv25519 ,
+or
+.BR rsa3072 .
+GnuPG's default is used when omitted.
+.TP
+.BI \-\-expire " expiration"
+Set the subkey lifetime as a number with an optional
+.BR d ,
+.BR w ,
+.BR m ,
+or
+.B y
+suffix. A month is 30 days and a year is 365 days.
+.B 0
+and
+.B never
+mean no expiration. The default is no expiration.
+.TP
+.BI \-\-pinentry-program " path"
+Use a particular Pinentry executable when setting the local private-key
+passphrase.
+.SS gpg
+.B trezor-coldkey
+.RI [ global-options ]
+.B gpg
+.I gpg-arguments ...
+.PP
+Run
+.BR gpg (1)
+against the Trezor administration home and agent. Arguments that override
+.B \-\-homedir
+or
+.B \-\-agent-program
+are rejected. If the public keyring changes, the command reports that a sync
+is needed.
+.SS sync
+.B trezor-coldkey
+.RI [ global-options ]
+.B sync
+.RI [ primary-fingerprint ]
+.PP
+Merge one selected public certificate between the Trezor and regular GnuPG
+homes. The fingerprint may be omitted when the Trezor home contains exactly
+one primary certificate. Private keys and ownertrust are not copied.
+.SS forget-subkey
+.B trezor-coldkey
+.RI [ global-options ]
+.B forget-subkey
+.I subkey-fingerprint
+.PP
+Remove one unpublished public subkey packet from the Trezor administration
+home. This does not revoke the subkey or delete its local private key. A later
+sync can restore the packet.
+.SS forget-key
+.B trezor-coldkey
+.RI [ global-options ]
+.B forget-key
+.I primary-fingerprint
+.PP
+Remove one public certificate from the Trezor administration home. The full
+primary fingerprint is required. A later import or sync can restore it.
+.SH ENVIRONMENT
+.TP
+.B TREZOR_GNUPGHOME
+Default Trezor administration home. If unset,
+.I ~/.gnupg/trezor
+is used.
+.TP
+.B GNUPGHOME
+Default regular GnuPG home. If unset, GnuPG's configured home is used.
+.SH EXAMPLES
+Create a Trezor key with a recorded creation time:
+.PP
+.EX
+trezor-coldkey init --time 981191106 "John Doe"
+.EE
+.PP
+Create signing, encryption, and authentication subkeys:
+.PP
+.EX
+trezor-coldkey local-subkey --usage sign PRIMARY_FINGERPRINT
+trezor-coldkey local-subkey --usage encrypt PRIMARY_FINGERPRINT
+trezor-coldkey local-subkey --usage auth PRIMARY_FINGERPRINT
+.EE
+.PP
+Set the primary expiration and synchronize the result:
+.PP
+.EX
+trezor-coldkey gpg --quick-set-expire PRIMARY_FINGERPRINT 1y
+trezor-coldkey sync
+.EE
+.SH FILES
+.TP
+.I ~/.gnupg/trezor
+Default Trezor administration home.
+.TP
+.I ~/.gnupg
+Typical regular GnuPG home when
+.B GNUPGHOME
+is unset.
+.SH SEE ALSO
+.BR gpg (1),
+.BR gpg-agent (1),
+.BR gpgconf (1),
+.BR trezor-gpg (1)
+.PP
+Project documentation:
+.UR https://github.com/chrisperelstein/trezor-coldkey
+https://github.com/chrisperelstein/trezor-coldkey
+.UE
+.SH AUTHORS
+Chris Perelstein.
+.SH DISCLAIMER
+Coldkey for Trezor is an independent open-source project. It is not affiliated
+with, endorsed by, or sponsored by Trezor Company s.r.o. Trezor is a trademark
+of its respective owner.
