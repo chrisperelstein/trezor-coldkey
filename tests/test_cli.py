@@ -291,9 +291,15 @@ def test_quiet_run_replays_gpg_diagnostics(monkeypatch, capsys):
     assert capsys.readouterr().err == "gpg: failed\n"
 
 
-def test_init_places_curve_without_splitting_homedir(monkeypatch, capsys):
+@pytest.mark.parametrize("existing_home", [False, True])
+def test_init_places_curve_without_splitting_homedir(
+        monkeypatch, capsys, tmp_path, existing_home):
+    trezor_home = tmp_path / "trezor"
+    if existing_home:
+        trezor_home.mkdir()
     args = cli.parse_args([
-        "--homedir", "/trezor", "--local-gnupghome", "/daily",
+        "--homedir", str(trezor_home),
+        "--local-gnupghome", str(tmp_path / "daily"),
         "init", "John Doe", "--time", "1", "--curve", "ed25519",
     ])
     run = mock.Mock()
@@ -301,18 +307,25 @@ def test_init_places_curve_without_splitting_homedir(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_gpg", lambda: "gpg")
     monkeypatch.setattr(cli, "_trezor_gpg", lambda: "/venv/bin/trezor-gpg")
     monkeypatch.setattr(cli, "_primary", lambda *_: "FINGERPRINT")
+    kill_agent = mock.Mock()
+    monkeypatch.setattr(cli.gpgtools, "kill_agent", kill_agent)
     sync_public = mock.Mock()
     monkeypatch.setattr(cli.keyrings, "sync_public", sync_public)
 
     cli.init(args)
 
     assert run.call_args_list[0].args[0] == [
-        "/venv/bin/trezor-gpg", "init", "--homedir", str(Path("/trezor")), "--time", "1",
+        "/venv/bin/trezor-gpg", "init", "--homedir", str(trezor_home),
+        "--time", "1",
         "--ecdsa-curve", "ed25519", "John Doe",
     ]
     assert run.call_args_list[0].kwargs["env"]["PATH"].split(":", 1)[0] == "/venv/bin"
+    if existing_home:
+        kill_agent.assert_not_called()
+    else:
+        kill_agent.assert_called_once_with("gpg", trezor_home)
     sync_public.assert_called_once_with(
-        "gpg", Path("/trezor"), Path("/daily"), "FINGERPRINT"
+        "gpg", trezor_home, tmp_path / "daily", "FINGERPRINT"
     )
     assert capsys.readouterr().out == (
         "creation time: 1\nfingerprint: FINGERPRINT\n"

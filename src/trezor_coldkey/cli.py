@@ -129,6 +129,8 @@ def _hardware_signer(device, primary_bytes):
 def init(args):
     gpg = _gpg()
     trezor_home, local_home = _homes(args, gpg)
+    if not trezor_home.exists():
+        gpgtools.kill_agent(gpg, trezor_home)
     trezor_gpg = _trezor_gpg()
     creation_time = _creation_time(args.time)
     command = [
